@@ -1,0 +1,18 @@
+camera_sources.json
+venv
+
+# Local camera credentials
+.env
+.env.*
+!.env.example
+
+# Local runtime data and captured test samples
+__pycache__/
+captured_phone_frames/
+seat_occupancy_data/
+seat_occupancy_*.csv
+images.jpeg
+output.jpg
+
+# Downloaded model weights
+*.pt
