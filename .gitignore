@@ -1,5 +1,6 @@
 # camera_sources.json
 venv
+.venv/
 
 # Local camera credentials
 .env
