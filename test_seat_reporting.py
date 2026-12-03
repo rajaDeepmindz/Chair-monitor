@@ -74,6 +74,31 @@ class SeatReportingTests(unittest.TestCase):
         self.assertEqual(summary["occupied_seconds_by_seat"]["Desk A"], 1)
         self.assertAlmostEqual(summary["window_coverage_percent"], 100 / 30_600)
 
+    def test_seat_transition_duration_is_split_at_the_sample_midpoint(self):
+        report = new_daily_report(date(2026, 12, 2), ["Desk A"])
+
+        add_sampled_interval(
+            report,
+            datetime(2026, 12, 2, 10, 0),
+            datetime(2026, 12, 2, 10, 0, 10),
+            set(),
+            10,
+            15,
+            {"Desk A"},
+        )
+        add_sampled_interval(
+            report,
+            datetime(2026, 12, 2, 10, 0, 10),
+            datetime(2026, 12, 2, 10, 0, 20),
+            {"Desk A"},
+            10,
+            15,
+            set(),
+        )
+
+        self.assertEqual(report["observed_seconds"], 20)
+        self.assertEqual(report["seats"]["Desk A"], 10)
+
     def test_wall_clock_adjustments_cannot_inflate_sampled_occupancy(self):
         report = new_daily_report(date(2026, 12, 2), ["Desk A"])
 
@@ -170,12 +195,19 @@ class SeatReportingTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             path = Path(temporary_directory) / "report.csv"
-            write_daily_report_csv(path, report, ["Desk A"], "Camera 2")
+            write_daily_report_csv(
+                path,
+                report,
+                ["Desk A"],
+                "Camera 2",
+                max_sample_gap_seconds=25,
+            )
             with path.open(newline="", encoding="utf-8-sig") as report_file:
                 rows = list(csv.DictReader(report_file))
 
         self.assertEqual(rows[0]["Camera"], "Camera 2")
         self.assertEqual([row["Seat"] for row in rows], ["Desk A", "TOTAL"])
+        self.assertEqual(rows[0]["Maximum accepted sample gap (seconds)"], "25.00")
 
 
 if __name__ == "__main__":

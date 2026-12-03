@@ -146,6 +146,7 @@ def add_sampled_interval(
     previous_occupied_seats: set[str],
     elapsed_seconds: float | None,
     max_gap_seconds: float,
+    current_occupied_seats: set[str] | None = None,
 ) -> float:
     if previous_capture_time is None or elapsed_seconds is None:
         return 0.0
@@ -161,11 +162,20 @@ def add_sampled_interval(
         ):
             report["skipped_gaps"] += 1
         return 0.0
+    interval_start = current_capture_time - timedelta(seconds=elapsed_seconds)
+    midpoint = interval_start + timedelta(seconds=elapsed_seconds / 2)
     return add_observed_interval(
         report,
-        current_capture_time - timedelta(seconds=elapsed_seconds),
-        current_capture_time,
+        interval_start,
+        midpoint,
         previous_occupied_seats,
+    ) + add_observed_interval(
+        report,
+        midpoint,
+        current_capture_time,
+        current_occupied_seats
+        if current_occupied_seats is not None
+        else previous_occupied_seats,
     )
 
 
@@ -197,6 +207,7 @@ def write_daily_report_csv(
     report: DailySeatReport,
     seat_names: list[str],
     camera_label: str | None = None,
+    max_sample_gap_seconds: float | None = None,
 ) -> None:
     summary = summarize_daily_report(report, seat_names)
     with path.open("w", newline="", encoding="utf-8-sig") as report_file:
@@ -213,6 +224,7 @@ def write_daily_report_csv(
             "Average seat occupancy",
             "Full-window recorded (%)",
             "Long sample gaps excluded",
+            "Maximum accepted sample gap (seconds)",
         ]
         writer.writerow((["Camera"] if camera_label is not None else []) + columns)
         for name in seat_names:
@@ -234,6 +246,11 @@ def write_daily_report_csv(
                 f"{average_for_seat:.4f}",
                 f"{summary['window_coverage_percent']:.2f}",
                 report["skipped_gaps"],
+                (
+                    f"{max_sample_gap_seconds:.2f}"
+                    if max_sample_gap_seconds is not None
+                    else ""
+                ),
             ]
             writer.writerow(([camera_label] if camera_label is not None else []) + row)
         total_row = [
@@ -248,6 +265,11 @@ def write_daily_report_csv(
             "",
             f"{summary['window_coverage_percent']:.2f}",
             report["skipped_gaps"],
+            (
+                f"{max_sample_gap_seconds:.2f}"
+                if max_sample_gap_seconds is not None
+                else ""
+            ),
         ]
         writer.writerow(
             ([camera_label] if camera_label is not None else []) + total_row

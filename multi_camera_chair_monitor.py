@@ -2,10 +2,11 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from typing import Protocol
 from uuid import uuid4
 
 import cv2
@@ -13,8 +14,20 @@ import numpy as np
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import Image, ImageTk
+import torch
+from rfdetr import RFDETRNano
+from rfdetr.assets.coco_classes import COCO_CLASSES
+from rfdetr.detr import RFDETRInference
 from ultralytics import YOLO
 
+from camera_crop_config import (
+    CropPolygon,
+    load_camera_crops,
+    polygon_pixel_bounds,
+    polygon_pixel_points,
+    save_camera_crops,
+    validate_crop_polygon,
+)
 from camera_config import (
     CameraConfig,
     save_camera_configs,
@@ -32,6 +45,14 @@ from seat_reporting import (
     summarize_daily_report,
     write_daily_report_csv,
 )
+from zone_camera_priority import (
+    is_zone_active_for_camera,
+    load_zone_camera_priorities,
+    normalize_zone_label,
+    preferred_camera_for_zone,
+    save_zone_camera_priorities,
+)
+from zone_collage import ZoneImageEntry, build_zone_collage
 
 BACKGROUND = "#0B1220"
 SIDEBAR = "#101B2D"
@@ -50,9 +71,28 @@ BLUE = PRIMARY
 MAX_SAMPLE_GAP_SECONDS = 3.0
 OCCUPANCY_RELEASE_GRACE_SECONDS = 2.0
 MIN_ZONE_SIZE_PIXELS = 10
+MIN_CROP_SIZE_PIXELS = 32
+MIN_CROP_WIDTH_RATIO = 0.08
+MIN_CROP_HEIGHT_RATIO = 0.12
+RFDETR_FALLBACK_INTERVAL_SECONDS = 0.75
+RFDETR_FALLBACK_CACHE_SECONDS = 1.25
+RFDETR_PERSON_CONFIDENCE = 0.25
+RFDETR_CROP_PADDING = 0.15
 
 PersonBounds = tuple[float, float, float, float]
-InferenceResult = tuple[int, np.ndarray, float, datetime, list[PersonBounds]]
+InferenceResult = tuple[
+    int,
+    np.ndarray,
+    float,
+    datetime,
+    list[PersonBounds],
+    str | None,
+]
+
+
+class RFDETRDetections(Protocol):
+    class_id: np.ndarray | None
+    xyxy: np.ndarray
 
 
 @dataclass
@@ -61,6 +101,14 @@ class SeatState:
     seconds: float = 0.0
     last_seen: float | None = None
     pending_frames: int = 0
+
+
+@dataclass(frozen=True)
+class InferenceProfile:
+    imgsz: int
+    max_sample_gap_seconds: float
+    rfdetr_fallback_interval_seconds: float
+    cpu_optimized: bool
 
 
 @dataclass
@@ -74,10 +122,13 @@ class CameraState:
     zones: list[DeskZone]
     report: DailySeatReport
     seats: dict[str, SeatState]
+    crop_polygon: CropPolygon | None = None
+    crop_revision: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
     source_revision: int = 0
     removed: bool = False
     latest_frame: np.ndarray | None = None
+    resolution: tuple[int, int] | None = None
     latest_capture_monotonic: float | None = None
     latest_capture_time: datetime | None = None
     sequence: int = 0
@@ -94,6 +145,8 @@ class CameraState:
     users_table_frame: tk.Frame | None = None
     users_table: ttk.Treeview | None = None
     timestamp_label: tk.Label | None = None
+    resolution_label: tk.Label | None = None
+    fullscreen_resolution_label: tk.Label | None = None
     occupancy_bar: tk.Canvas | None = None
     feedback_label: tk.Label | None = None
     collapse_button: tk.Button | None = None
@@ -116,6 +169,13 @@ class CameraState:
     drag_zone_name: str | None = None
     drag_initial_bounds: tuple[int, int, int, int] | None = None
     draft_item: int | None = None
+    crop_gesture_start: tuple[int, int, int, int] | None = None
+    crop_last_canvas_point: tuple[int, int] | None = None
+    crop_mouse_down: bool = False
+    crop_gesture_moved: bool = False
+    crop_draft_polygon: CropPolygon | None = None
+    crop_draft_points: list[tuple[float, float]] = field(default_factory=list)
+    crop_draft_closed: bool = False
     inference_result: InferenceResult | None = None
     rendered_frame: np.ndarray | None = None
     raw_frame: np.ndarray | None = None
@@ -123,7 +183,7 @@ class CameraState:
     show_heatmap: bool = False
     latest_people: list[PersonBounds] = field(default_factory=list)
     collapsed: bool = False
-    show_user_names: bool = False
+    show_users_table: bool = False
 
     @property
     def label(self) -> str:
@@ -181,6 +241,154 @@ def _person_overlaps_zone(
     return overlap_width * overlap_height / person_area >= 0.2
 
 
+def _boxes_match(first: PersonBounds, second: PersonBounds) -> bool:
+    first_area = max(0.0, first[2] - first[0]) * max(0.0, first[3] - first[1])
+    second_area = max(0.0, second[2] - second[0]) * max(0.0, second[3] - second[1])
+    smaller_area = min(first_area, second_area)
+    if smaller_area <= 0:
+        return False
+    overlap_width = max(0.0, min(first[2], second[2]) - max(first[0], second[0]))
+    overlap_height = max(0.0, min(first[3], second[3]) - max(first[1], second[1]))
+    return overlap_width * overlap_height / smaller_area >= 0.5
+
+
+def _offset_pose_keypoints(
+    keypoints: list[list[float]],
+    offset_x: int,
+    offset_y: int,
+) -> list[list[float]]:
+    return [
+        [point[0] + offset_x, point[1] + offset_y, *point[2:]]
+        for point in keypoints
+    ]
+
+
+def _polygon_inference_crop(
+    frame: np.ndarray,
+    polygon: CropPolygon | None,
+) -> tuple[np.ndarray, int, int]:
+    frame_height, frame_width = frame.shape[:2]
+    if polygon is None:
+        return frame, 0, 0
+    points = polygon_pixel_points(polygon, frame_width, frame_height)
+    left, top, right, bottom = polygon_pixel_bounds(
+        polygon,
+        frame_width,
+        frame_height,
+    )
+    cropped = frame[top:bottom, left:right].copy()
+    local_points = np.asarray(
+        [(x - left, y - top) for x, y in points],
+        dtype=np.int32,
+    )
+    mask = np.zeros(cropped.shape[:2], dtype=np.uint8)
+    cv2.fillPoly(mask, [local_points], 255)
+    cropped[mask == 0] = 0
+    return cropped, left, top
+
+
+def _bounds_center_in_polygon(
+    bounds: PersonBounds,
+    polygon: CropPolygon,
+    frame_width: int,
+    frame_height: int,
+) -> bool:
+    center = (
+        (bounds[0] + bounds[2]) / 2,
+        (bounds[1] + bounds[3]) / 2,
+    )
+    polygon_points = np.asarray(
+        polygon_pixel_points(polygon, frame_width, frame_height),
+        dtype=np.int32,
+    )
+    return cv2.pointPolygonTest(polygon_points, center, False) >= 0
+
+
+def _rfdetr_person_candidates(
+    detections: RFDETRDetections,
+    person_class_id: int,
+    zones: list[DeskZone],
+    pose_bounds: list[PersonBounds],
+    frame_width: int,
+    frame_height: int,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    crop_polygon: CropPolygon | None = None,
+) -> list[PersonBounds]:
+    if detections.class_id is None:
+        return []
+    candidates: list[PersonBounds] = []
+    for class_id, raw_bounds in zip(detections.class_id, detections.xyxy):
+        if int(class_id) != person_class_id or len(raw_bounds) < 4:
+            continue
+        bounds: PersonBounds = (
+            float(raw_bounds[0]) + offset_x,
+            float(raw_bounds[1]) + offset_y,
+            float(raw_bounds[2]) + offset_x,
+            float(raw_bounds[3]) + offset_y,
+        )
+        if (
+            not all(math.isfinite(value) for value in bounds)
+            or bounds[2] <= bounds[0]
+            or bounds[3] <= bounds[1]
+            or (
+                crop_polygon is not None
+                and not _bounds_center_in_polygon(
+                    bounds,
+                    crop_polygon,
+                    frame_width,
+                    frame_height,
+                )
+            )
+            or not any(
+                _person_overlaps_zone(bounds, zone, frame_width, frame_height)
+                for zone in zones
+            )
+            or any(_boxes_match(bounds, pose_box) for pose_box in pose_bounds)
+        ):
+            continue
+        candidates.append(bounds)
+    return candidates
+
+
+def _padded_crop_bounds(
+    bounds: PersonBounds,
+    frame_width: int,
+    frame_height: int,
+    padding: float = RFDETR_CROP_PADDING,
+) -> tuple[int, int, int, int] | None:
+    x1, y1, x2, y2 = bounds
+    if not all(math.isfinite(value) for value in bounds) or x2 <= x1 or y2 <= y1:
+        return None
+    pad_x = (x2 - x1) * padding
+    pad_y = (y2 - y1) * padding
+    left = max(0, math.floor(x1 - pad_x))
+    top = max(0, math.floor(y1 - pad_y))
+    right = min(frame_width, math.ceil(x2 + pad_x))
+    bottom = min(frame_height, math.ceil(y2 + pad_y))
+    return (left, top, right, bottom) if right > left and bottom > top else None
+
+
+def _inference_profile(
+    cuda_available: bool,
+    enabled_camera_count: int,
+) -> InferenceProfile:
+    if cuda_available:
+        return InferenceProfile(
+            imgsz=960,
+            max_sample_gap_seconds=MAX_SAMPLE_GAP_SECONDS,
+            rfdetr_fallback_interval_seconds=RFDETR_FALLBACK_INTERVAL_SECONDS,
+            cpu_optimized=False,
+        )
+    camera_count = max(1, enabled_camera_count)
+    return InferenceProfile(
+        imgsz=640,
+        max_sample_gap_seconds=max(15.0, 15.0 + 5.0 * camera_count),
+        rfdetr_fallback_interval_seconds=max(30.0, 10.0 * camera_count),
+        cpu_optimized=True,
+    )
+
+
 def accumulate_seated_heatmap(
     heatmap: np.ndarray,
     people: list[PersonBounds],
@@ -230,7 +438,26 @@ def run_multi_camera_chair_monitor(
     project_dir: Path,
     config_path: Path,
 ) -> None:
-    model = YOLO(str(project_dir / "yolo11n-pose.pt"))
+    camera_crops = load_camera_crops(project_dir / "camera_crop_areas.json")
+    model = YOLO(str(project_dir / "yolo11s-pose.pt"))
+    person_class_id = next(
+        (
+            class_id
+            for class_id, name in COCO_CLASSES.items()
+            if name.strip().lower() == "person"
+        ),
+        None,
+    )
+    if person_class_id is None:
+        raise RuntimeError("RF-DETR's COCO classes do not include person.")
+    inference_profile = _inference_profile(
+        torch.cuda.is_available(),
+        sum(config.enabled for config in configs),
+    )
+    person_detector = RFDETRNano(
+        resolution=640,
+        device="cuda" if torch.cuda.is_available() else "cpu",
+    ).inference(compile=False, batch_size=1)
     report_date = date.today()
     cameras: list[CameraState] = []
     for config in configs:
@@ -256,6 +483,7 @@ def run_multi_camera_chair_monitor(
                 zones=zones,
                 report=report,
                 seats={zone["name"]: SeatState() for zone in zones},
+                crop_polygon=camera_crops.get(config.id),
                 connection_status="Connecting..." if config.enabled else "OFF",
             )
         )
@@ -263,8 +491,11 @@ def run_multi_camera_chair_monitor(
     monitor = MultiCameraChairMonitor(
         cameras,
         model,
+        person_detector,
+        int(person_class_id),
         config_path,
         project_dir,
+        inference_profile,
     )
     monitor.run()
 
@@ -274,19 +505,43 @@ class MultiCameraChairMonitor:
         self,
         cameras: list[CameraState],
         model: YOLO,
+        person_detector: RFDETRInference,
+        person_class_id: int,
         config_path: Path,
         project_dir: Path,
+        inference_profile: InferenceProfile,
     ) -> None:
         self.cameras = cameras
         self.model = model
+        self.person_detector = person_detector
+        self.person_class_id = person_class_id
         self.config_path = config_path
         self.project_dir = project_dir
+        self.crop_config_path = project_dir / "camera_crop_areas.json"
+        self.zone_configuration_lock = threading.RLock()
+        self.zone_priority_path = project_dir / "camera_zone_priorities.json"
+        self.zone_camera_priorities = load_zone_camera_priorities(
+            self.zone_priority_path
+        )
+        self.zone_camera_ids_by_label = self._build_zone_camera_index()
+        self.zone_configuration_revision = 0
+        self.inference_profile = inference_profile
+        self.last_cpu_fallback_attempt = (
+            time.monotonic() - inference_profile.rfdetr_fallback_interval_seconds
+        )
         self.running = True
         self.setup_mode = False
+        self.crop_editor_camera_id: str | None = None
+        self.crop_return_view: tuple[str, str] | None = None
         self.view_mode = "grid"
         self.grid_column_count = 2
         self._layout_resize_pending = False
         self.header_compact_layout: bool | None = None
+        self.zone_collage_window: tk.Toplevel | None = None
+        self.zone_collage_canvas: tk.Canvas | None = None
+        self.zone_collage_photo: ImageTk.PhotoImage | None = None
+        self.zone_collage_image_item: int | None = None
+        self.zone_collage_after_id: str | None = None
         self.focus_camera_id = next(
             (camera.id for camera in cameras if camera.enabled),
             cameras[0].id if cameras else "",
@@ -308,6 +563,412 @@ class MultiCameraChairMonitor:
             daemon=True,
         ).start()
         self.root.after(0, self.update_frames)
+
+    def _build_zone_camera_index(self) -> dict[str, set[str]]:
+        camera_ids_by_label: dict[str, set[str]] = {}
+        for camera in self.cameras:
+            with camera.lock:
+                zones = list(camera.zones)
+            for zone in zones:
+                label = normalize_zone_label(zone["name"])
+                camera_ids_by_label.setdefault(label, set()).add(camera.id)
+        return camera_ids_by_label
+
+    def _active_zones(
+        self,
+        camera: CameraState,
+        zones: list[DeskZone] | None = None,
+        *,
+        priorities: Mapping[str, str] | None = None,
+        camera_ids_by_label: Mapping[str, set[str]] | None = None,
+    ) -> list[DeskZone]:
+        if zones is None:
+            with camera.lock:
+                zones = list(camera.zones)
+        priorities = (
+            self.zone_camera_priorities if priorities is None else priorities
+        )
+        camera_ids_by_label = (
+            self.zone_camera_ids_by_label
+            if camera_ids_by_label is None
+            else camera_ids_by_label
+        )
+        return [
+            zone
+            for zone in zones
+            if is_zone_active_for_camera(
+                zone["name"],
+                camera.id,
+                priorities,
+                camera_ids_by_label,
+            )
+        ]
+
+    def _preferred_camera_id(self, zone_name: str) -> str | None:
+        return preferred_camera_for_zone(
+            zone_name,
+            getattr(self, "zone_camera_priorities", {}),
+            getattr(self, "zone_camera_ids_by_label", {}),
+        )
+
+    def _invalidate_zone_ownership(self) -> None:
+        with self.zone_configuration_lock:
+            self.zone_camera_ids_by_label = self._build_zone_camera_index()
+            self.zone_configuration_revision += 1
+        for camera in self.cameras:
+            with camera.lock:
+                camera.inference_result = None
+            camera.latest_people = []
+            camera.heatmap = None
+            camera.last_sample_monotonic = None
+            camera.last_sample_time = None
+            camera.last_occupied_seats = set()
+            for seat in camera.seats.values():
+                seat.occupied = False
+                seat.seconds = 0.0
+                seat.last_seen = None
+                seat.pending_frames = 0
+            if camera.raw_frame is not None:
+                self._show_frame(
+                    camera,
+                    self._compose_camera_frame(
+                        camera,
+                        camera.raw_frame,
+                        camera.latest_people,
+                    ),
+                )
+
+    def edit_zone_camera_priorities(self) -> None:
+        display_labels: dict[str, str] = {}
+        for camera in self.cameras:
+            for zone in camera.zones:
+                display_labels.setdefault(
+                    normalize_zone_label(zone["name"]),
+                    zone["name"],
+                )
+        duplicate_labels = {
+            label: camera_ids
+            for label, camera_ids in self.zone_camera_ids_by_label.items()
+            if len(camera_ids) > 1
+        }
+        window = tk.Toplevel(self.root)
+        window.title("Camera priority by chair label")
+        window.configure(bg=BACKGROUND)
+        window.geometry("620x480")
+        window.minsize(480, 300)
+        window.transient(self.root)
+
+        tk.Label(
+            window,
+            text=(
+                "Use the same chair label on cameras that show the same chair. "
+                "Each repeated label can be counted from one preferred camera."
+            ),
+            bg=BACKGROUND,
+            fg=TEXT,
+            justify="left",
+            wraplength=570,
+            font=("Arial", 10),
+        ).pack(fill="x", padx=18, pady=(16, 10))
+
+        selections: dict[str, tuple[tk.StringVar, dict[str, str]]] = {}
+        if not duplicate_labels:
+            tk.Label(
+                window,
+                text="No repeated chair labels yet. Draw the same label on multiple cameras first.",
+                bg=BACKGROUND,
+                fg=MUTED,
+                justify="left",
+                wraplength=570,
+            ).pack(fill="x", padx=18, pady=10)
+        else:
+            container = tk.Frame(window, bg=BACKGROUND)
+            container.pack(fill="both", expand=True, padx=18, pady=6)
+            canvas = tk.Canvas(
+                container,
+                bg=BACKGROUND,
+                highlightthickness=0,
+            )
+            scrollbar = tk.Scrollbar(
+                container,
+                orient="vertical",
+                command=canvas.yview,
+            )
+            content = tk.Frame(canvas, bg=BACKGROUND)
+            content.bind(
+                "<Configure>",
+                lambda _: canvas.configure(
+                    scrollregion=canvas.bbox("all")
+                ),
+            )
+            content_window = canvas.create_window(
+                (0, 0),
+                window=content,
+                anchor="nw",
+            )
+            canvas.bind(
+                "<Configure>",
+                lambda event: canvas.itemconfigure(
+                    content_window,
+                    width=event.width,
+                ),
+            )
+            canvas.configure(yscrollcommand=scrollbar.set)
+            canvas.pack(side="left", fill="both", expand=True)
+            scrollbar.pack(side="right", fill="y")
+            content.grid_columnconfigure(0, weight=1)
+
+            tk.Label(
+                content,
+                text="REPEATED LABEL",
+                bg=BACKGROUND,
+                fg=MUTED,
+                font=("Arial", 8, "bold"),
+            ).grid(row=0, column=0, sticky="w", padx=4, pady=6)
+            tk.Label(
+                content,
+                text="COUNT FROM",
+                bg=BACKGROUND,
+                fg=MUTED,
+                font=("Arial", 8, "bold"),
+            ).grid(row=0, column=1, sticky="w", padx=4, pady=6)
+
+            cameras_by_id = {camera.id: camera for camera in self.cameras}
+            for row, (label, camera_ids) in enumerate(
+                sorted(duplicate_labels.items()),
+                start=1,
+            ):
+                display_label = display_labels[label]
+                camera_options = {
+                    f"{cameras_by_id[camera_id].name} [{camera_id}]": camera_id
+                    for camera_id in sorted(camera_ids)
+                    if camera_id in cameras_by_id
+                }
+                options = {"All cameras": ""} | camera_options
+                preferred_id = self._preferred_camera_id(label)
+                selected_option = next(
+                    (
+                        option
+                        for option, camera_id in options.items()
+                        if camera_id == (preferred_id or "")
+                    ),
+                    "All cameras",
+                )
+                tk.Label(
+                    content,
+                    text=display_label,
+                    bg=BACKGROUND,
+                    fg=TEXT,
+                    anchor="w",
+                ).grid(row=row, column=0, sticky="ew", padx=4, pady=4)
+                selected = tk.StringVar(value=selected_option)
+                ttk.Combobox(
+                    content,
+                    textvariable=selected,
+                    values=tuple(options),
+                    state="readonly",
+                    width=32,
+                ).grid(row=row, column=1, sticky="ew", padx=4, pady=4)
+                selections[display_label] = (selected, options)
+
+        buttons = tk.Frame(window, bg=BACKGROUND)
+        buttons.pack(fill="x", padx=18, pady=14)
+        self._button(
+            buttons,
+            "CANCEL",
+            window.destroy,
+            color=PANEL_HOVER,
+        ).pack(side="right", padx=(6, 0))
+
+        def save_priorities() -> None:
+            updated_priorities = dict(self.zone_camera_priorities)
+            for display_label, (selected, options) in selections.items():
+                preferred_id = options.get(selected.get(), "")
+                normalized_label = normalize_zone_label(display_label)
+                if preferred_id:
+                    updated_priorities[normalized_label] = preferred_id
+                else:
+                    updated_priorities.pop(normalized_label, None)
+            try:
+                save_zone_camera_priorities(
+                    self.zone_priority_path,
+                    updated_priorities,
+                )
+            except (OSError, ValueError) as error:
+                messagebox.showerror(
+                    "Could not save camera priorities",
+                    f"Could not write {self.zone_priority_path}: {error}",
+                    parent=window,
+                )
+                return
+            with self.zone_configuration_lock:
+                self.zone_camera_priorities = updated_priorities
+                self._invalidate_zone_ownership()
+            window.destroy()
+
+        if duplicate_labels:
+            self._button(buttons, "APPLY", save_priorities).pack(side="right")
+        else:
+            self._button(buttons, "CLOSE", window.destroy).pack(side="right")
+        window.grab_set()
+
+    def _build_zone_collage_image(self) -> Image.Image:
+        entries: list[ZoneImageEntry] = []
+        cameras_by_id = {camera.id: camera for camera in self.cameras}
+        for camera in tuple(self.cameras):
+            with camera.lock:
+                zones = list(camera.zones)
+                frame = camera.raw_frame
+                enabled = camera.enabled
+            for zone in zones:
+                preferred_id = self._preferred_camera_id(zone["name"])
+                status = (
+                    f"PRIMARY CAMERA: {cameras_by_id[preferred_id].name}"
+                    if preferred_id is not None
+                    and preferred_id != camera.id
+                    else None
+                )
+                crop_image: Image.Image | None = None
+                if frame is not None and enabled:
+                    frame_height, frame_width = frame.shape[:2]
+                    x1, y1, x2, y2 = zone_pixel_bounds(
+                        zone,
+                        frame_width,
+                        frame_height,
+                    )
+                    left = max(0, min(frame_width, x1))
+                    top = max(0, min(frame_height, y1))
+                    right = max(0, min(frame_width, x2))
+                    bottom = max(0, min(frame_height, y2))
+                    if right > left and bottom > top:
+                        crop = frame[top:bottom, left:right]
+                        crop_image = Image.fromarray(
+                            cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                        )
+                entries.append((camera.name, zone["name"], crop_image, status))
+        return build_zone_collage(entries)
+
+    def open_zone_collage(self) -> None:
+        if (
+            self.zone_collage_window is not None
+            and self.zone_collage_window.winfo_exists()
+        ):
+            self.zone_collage_window.lift()
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Chair zone collage")
+        window.configure(bg=BACKGROUND)
+        window.geometry("1100x720")
+        window.minsize(640, 420)
+        window.transient(self.root)
+        self.zone_collage_window = window
+        self.zone_collage_canvas = None
+        self.zone_collage_image_item = None
+        self.zone_collage_photo = None
+
+        toolbar = tk.Frame(window, bg=SIDEBAR)
+        toolbar.pack(fill="x")
+        tk.Label(
+            toolbar,
+            text="LIVE CHAIR ZONES",
+            bg=SIDEBAR,
+            fg=TEXT,
+            font=("Arial", 10, "bold"),
+        ).pack(side="left", padx=14, pady=10)
+        self._button(
+            toolbar,
+            "SAVE SNAPSHOT",
+            self.save_zone_collage_snapshot,
+        ).pack(side="right", padx=8, pady=6)
+
+        body = tk.Frame(window, bg=BACKGROUND)
+        body.pack(fill="both", expand=True)
+        canvas = tk.Canvas(
+            body,
+            bg=BACKGROUND,
+            highlightthickness=0,
+        )
+        horizontal = tk.Scrollbar(
+            body,
+            orient="horizontal",
+            command=canvas.xview,
+        )
+        vertical = tk.Scrollbar(
+            body,
+            orient="vertical",
+            command=canvas.yview,
+        )
+        canvas.configure(
+            xscrollcommand=horizontal.set,
+            yscrollcommand=vertical.set,
+        )
+        canvas.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=1)
+        self.zone_collage_canvas = canvas
+
+        window.protocol("WM_DELETE_WINDOW", self._close_zone_collage_window)
+        self._refresh_zone_collage()
+
+    def _close_zone_collage_window(self) -> None:
+        window = self.zone_collage_window
+        if self.zone_collage_after_id is not None:
+            self.root.after_cancel(self.zone_collage_after_id)
+            self.zone_collage_after_id = None
+        self.zone_collage_window = None
+        self.zone_collage_canvas = None
+        self.zone_collage_photo = None
+        self.zone_collage_image_item = None
+        if window is not None and window.winfo_exists():
+            window.destroy()
+
+    def _refresh_zone_collage(self) -> None:
+        window = self.zone_collage_window
+        canvas = self.zone_collage_canvas
+        if window is None or canvas is None or not window.winfo_exists():
+            return
+        collage = self._build_zone_collage_image()
+        self.zone_collage_photo = ImageTk.PhotoImage(collage, master=window)
+        if self.zone_collage_image_item is None:
+            self.zone_collage_image_item = canvas.create_image(
+                0,
+                0,
+                image=self.zone_collage_photo,
+                anchor="nw",
+            )
+        else:
+            canvas.itemconfigure(
+                self.zone_collage_image_item,
+                image=self.zone_collage_photo,
+            )
+        canvas.configure(
+            scrollregion=(0, 0, collage.width, collage.height)
+        )
+        self.zone_collage_after_id = self.root.after(
+            1000,
+            self._refresh_zone_collage,
+        )
+
+    def save_zone_collage_snapshot(self) -> None:
+        destination = filedialog.asksaveasfilename(
+            parent=self.zone_collage_window or self.root,
+            title="Save chair zone collage",
+            initialfile="chair_zone_collage.png",
+            defaultextension=".png",
+            filetypes=[("PNG image", "*.png")],
+        )
+        if not destination:
+            return
+        try:
+            self._build_zone_collage_image().save(destination, format="PNG")
+        except OSError as error:
+            messagebox.showerror(
+                "Could not save zone collage",
+                f"Could not write the PNG file: {error}",
+                parent=self.zone_collage_window or self.root,
+            )
 
     def _build_ui(self) -> None:
         table_style = ttk.Style(self.root)
@@ -420,6 +1081,18 @@ class MultiCameraChairMonitor:
             self.toggle_setup,
         )
         self.setup_button.pack(side="left", padx=3)
+        self._button(
+            controls,
+            "CAMERA PRIORITY",
+            self.edit_zone_camera_priorities,
+            color=PANEL_HOVER,
+        ).pack(side="left", padx=3)
+        self._button(
+            controls,
+            "ZONE COLLAGE",
+            self.open_zone_collage,
+            color=PANEL_HOVER,
+        ).pack(side="left", padx=3)
         self._button(controls, "ADD CAMERA", self.add_camera).pack(
             side="left",
             padx=3,
@@ -606,10 +1279,23 @@ class MultiCameraChairMonitor:
         return "break"
 
     def _set_view_mode(self, mode: str) -> None:
+        if self.crop_editor_camera_id is not None and mode != "focus":
+            camera = self._camera_by_id(self.crop_editor_camera_id)
+            if camera is not None:
+                self._set_status(camera, "Save or cancel the crop edit before changing views.")
+            return
         self.view_mode = mode
         self._render_camera_tiles()
 
     def _select_focus_camera(self, camera_id: str) -> None:
+        if (
+            self.crop_editor_camera_id is not None
+            and camera_id != self.crop_editor_camera_id
+        ):
+            camera = self._camera_by_id(self.crop_editor_camera_id)
+            if camera is not None:
+                self._set_status(camera, "Save or cancel the crop edit before changing cameras.")
+            return
         self.focus_camera_id = camera_id
         camera = self._camera_by_id(camera_id)
         self.focus_var.set(camera.name if camera is not None else "")
@@ -632,12 +1318,14 @@ class MultiCameraChairMonitor:
     def _render_camera_tiles(self) -> None:
         for camera in self.cameras:
             self._reset_drag(camera)
+            self._reset_crop_drag(camera)
             camera.canvas = None
             camera.status_label = None
             camera.summary_label = None
             camera.users_table_frame = None
             camera.users_table = None
             camera.timestamp_label = None
+            camera.resolution_label = None
             camera.occupancy_bar = None
             camera.feedback_label = None
             camera.collapse_button = None
@@ -750,6 +1438,15 @@ class MultiCameraChairMonitor:
             padx=5,
         )
         camera.collapse_button.pack(side="left")
+        camera.resolution_label = tk.Label(
+            header,
+            text="RES --",
+            font=("Arial", 8, "bold"),
+            bg=PANEL,
+            fg=MUTED,
+            anchor="w",
+        )
+        camera.resolution_label.pack(side="left", padx=(4, 8))
         camera.enabled_var = tk.BooleanVar(value=camera.enabled)
         tk.Checkbutton(
             header,
@@ -815,18 +1512,31 @@ class MultiCameraChairMonitor:
             12,
             12,
             620,
-            42,
+            78,
             fill=SIDEBAR,
             outline=WARNING,
             state="hidden",
         )
         camera.hint_text = camera.canvas.create_text(
             20,
-            27,
-            anchor="w",
-            text="Drag chair to move; drag corner to resize; empty space to add",
+            18,
+            anchor="nw",
+            text=(
+                "Click around the boundary to add connected points, or drag to trace "
+                "freehand. Close at the first point or use CLOSE POLYGON.\n"
+                "Include full seated bodies with a margin. Only the polygon is "
+                "analyzed; preview and network stay full-frame."
+                if self.crop_editor_camera_id == camera.id
+                else (
+                    "Best area: include the chair seat and where a seated person's "
+                    "torso/hips appear.\n"
+                    "Keep one tight area per chair, clear of walkways. Detection uses "
+                    "person pose, not chair color."
+                )
+            ),
             fill=WARNING,
-            font=("Arial", 9, "bold"),
+            font=("Arial", 8, "bold"),
+            width=585,
             state="hidden",
         )
         camera.canvas.bind(
@@ -849,9 +1559,12 @@ class MultiCameraChairMonitor:
             ),
         )
         if (
-            self.setup_mode
-            and camera.enabled
+            camera.enabled
             and camera.id == self.focus_camera_id
+            and (
+                self.setup_mode
+                or self.crop_editor_camera_id == camera.id
+            )
         ):
             camera.canvas.itemconfigure(camera.hint_background, state="normal")
             camera.canvas.itemconfigure(camera.hint_text, state="normal")
@@ -946,6 +1659,7 @@ class MultiCameraChairMonitor:
             )
         camera.users_table.tag_configure("occupied", foreground=SUCCESS)
         camera.users_table.tag_configure("empty", foreground=MUTED)
+        camera.users_table.tag_configure("ignored", foreground=WARNING)
         camera.users_table.grid(row=0, column=0, sticky="ew")
         users_scrollbar = ttk.Scrollbar(
             camera.users_table_frame,
@@ -954,11 +1668,11 @@ class MultiCameraChairMonitor:
         )
         users_scrollbar.grid(row=0, column=1, sticky="ns")
         camera.users_table.configure(yscrollcommand=users_scrollbar.set)
-        if not camera.show_user_names:
+        if not camera.show_users_table:
             camera.users_table_frame.grid_remove()
         camera.view_users_button = self._button(
             camera.card_content,
-            "HIDE USERS" if camera.show_user_names else "VIEW USERS",
+            "HIDE USERS" if camera.show_users_table else "VIEW USERS",
             lambda selected=camera: self._toggle_camera_users(selected),
             color=PANEL_HOVER,
         )
@@ -971,6 +1685,44 @@ class MultiCameraChairMonitor:
             lambda selected=camera: self.open_camera_fullscreen(selected),
             color=PRIMARY,
         ).pack(side="left")
+        if self.crop_editor_camera_id == camera.id:
+            self._button(
+                actions,
+                "SAVE CROP",
+                lambda selected=camera: self._save_camera_crop(selected),
+                color=SUCCESS,
+            ).pack(side="left", padx=(8, 0))
+            self._button(
+                actions,
+                "CLOSE POLYGON",
+                lambda selected=camera: self._close_camera_crop_polygon(selected),
+                color=PRIMARY,
+            ).pack(side="left", padx=(8, 0))
+            self._button(
+                actions,
+                "UNDO POINT",
+                lambda selected=camera: self._undo_camera_crop_point(selected),
+                color=PANEL_HOVER,
+            ).pack(side="left", padx=(8, 0))
+            self._button(
+                actions,
+                "FULL FRAME",
+                lambda selected=camera: self._use_full_frame_crop(selected),
+                color=PANEL_HOVER,
+            ).pack(side="left", padx=(8, 0))
+            self._button(
+                actions,
+                "CANCEL",
+                self._cancel_camera_crop,
+                color=DANGER,
+            ).pack(side="left", padx=(8, 0))
+        else:
+            self._button(
+                actions,
+                "✎ EDIT CROP",
+                lambda selected=camera: self._start_camera_crop_edit(selected),
+                color=PANEL_HOVER,
+            ).pack(side="left", padx=(8, 0))
         camera.heatmap_button = self._button(
             actions,
             "HIDE HEATMAP" if camera.show_heatmap else "SHOW HEATMAP",
@@ -1030,6 +1782,14 @@ class MultiCameraChairMonitor:
             bg=SIDEBAR,
             fg=TEXT,
         ).pack(side="left")
+        camera.fullscreen_resolution_label = tk.Label(
+            toolbar,
+            text="RES --",
+            font=("Arial", 9, "bold"),
+            bg=SIDEBAR,
+            fg=MUTED,
+        )
+        camera.fullscreen_resolution_label.pack(side="left", padx=(8, 0))
         tk.Label(
             toolbar,
             text="LIVE CAMERA VIEW",
@@ -1080,14 +1840,11 @@ class MultiCameraChairMonitor:
             return
         target_width = max(1, canvas.winfo_width())
         target_height = max(1, canvas.winfo_height())
-        frame_height, frame_width = frame.shape[:2]
-        scale = min(target_width / frame_width, target_height / frame_height)
-        shown_width = max(1, int(frame_width * scale))
-        shown_height = max(1, int(frame_height * scale))
-        image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-        image = image.resize(
-            (shown_width, shown_height),
-            Image.Resampling.BILINEAR,
+        image, shown_width, shown_height = self._prepare_display_image(
+            camera,
+            frame,
+            target_width,
+            target_height,
         )
         camera.fullscreen_photo = ImageTk.PhotoImage(image=image)
         offset_x = (target_width - shown_width) // 2
@@ -1112,6 +1869,7 @@ class MultiCameraChairMonitor:
         camera.fullscreen_window = None
         camera.fullscreen_canvas = None
         camera.fullscreen_heatmap_button = None
+        camera.fullscreen_resolution_label = None
         camera.fullscreen_photo = None
         camera.fullscreen_item = None
         if window is not None and window.winfo_exists():
@@ -1139,13 +1897,13 @@ class MultiCameraChairMonitor:
         )
 
     def _toggle_camera_users(self, camera: CameraState) -> None:
-        camera.show_user_names = not camera.show_user_names
+        camera.show_users_table = not camera.show_users_table
         if camera.view_users_button is not None:
             camera.view_users_button.configure(
-                text="HIDE USERS" if camera.show_user_names else "VIEW USERS"
+                text="HIDE USERS" if camera.show_users_table else "VIEW USERS"
             )
         if camera.users_table_frame is not None:
-            if camera.show_user_names:
+            if camera.show_users_table:
                 camera.users_table_frame.grid()
             else:
                 camera.users_table_frame.grid_remove()
@@ -1159,6 +1917,167 @@ class MultiCameraChairMonitor:
                 ),
             )
         self._update_summary(camera)
+
+    def _start_camera_crop_edit(self, camera: CameraState) -> None:
+        if self.crop_editor_camera_id is not None:
+            if self.crop_editor_camera_id != camera.id:
+                self._set_status(camera, "Finish the other camera's crop edit first.")
+            return
+        if not camera.enabled or camera.raw_frame is None:
+            self._set_status(camera, "Wait for this camera's live video before cropping.")
+            return
+        if self.setup_mode:
+            self.setup_mode = False
+            self.setup_button.configure(text="SET CHAIR AREAS")
+        self.crop_return_view = (self.view_mode, self.focus_camera_id)
+        self.crop_editor_camera_id = camera.id
+        camera.crop_draft_polygon = camera.crop_polygon
+        camera.crop_draft_points.clear()
+        camera.crop_draft_closed = camera.crop_polygon is not None
+        self._reset_crop_drag(camera)
+        self.view_mode = "focus"
+        self.focus_camera_id = camera.id
+        self._render_camera_tiles()
+        self._set_status(
+            camera,
+            "Click polygon points or trace the boundary with the mouse.",
+        )
+
+    def _finish_camera_crop_edit(self, camera: CameraState) -> None:
+        self._reset_crop_drag(camera)
+        camera.crop_draft_polygon = None
+        camera.crop_draft_points.clear()
+        camera.crop_draft_closed = False
+        self.crop_editor_camera_id = None
+        previous_view = self.crop_return_view
+        self.crop_return_view = None
+        if previous_view is not None:
+            self.view_mode, previous_focus_id = previous_view
+            if self._camera_by_id(previous_focus_id) is not None:
+                self.focus_camera_id = previous_focus_id
+        self._render_camera_tiles()
+
+    def _save_camera_crop(self, camera: CameraState) -> None:
+        if self.crop_editor_camera_id != camera.id:
+            return
+        if camera.crop_draft_polygon is None:
+            self._set_status(camera, "Close a polygon with at least three points first.")
+            return
+        if camera.raw_frame is not None:
+            frame_height, frame_width = camera.raw_frame.shape[:2]
+            left, top, right, bottom = polygon_pixel_bounds(
+                camera.crop_draft_polygon,
+                frame_width,
+                frame_height,
+            )
+            if (
+                right - left
+                < max(MIN_CROP_SIZE_PIXELS, int(frame_width * MIN_CROP_WIDTH_RATIO))
+                or bottom - top
+                < max(MIN_CROP_SIZE_PIXELS, int(frame_height * MIN_CROP_HEIGHT_RATIO))
+            ):
+                self._set_status(
+                    camera,
+                    "Crop is too small. Include the seated person's full body.",
+                )
+                return
+        if not self._persist_camera_crop(camera, camera.crop_draft_polygon):
+            return
+        self._finish_camera_crop_edit(camera)
+        self._set_status(camera, "Camera crop saved. Detection now uses this area.")
+
+    def _close_camera_crop_polygon(self, camera: CameraState) -> None:
+        if self.crop_editor_camera_id != camera.id or camera.crop_mouse_down:
+            return
+        if len(camera.crop_draft_points) < 3:
+            self._set_status(camera, "Add at least three points before closing the polygon.")
+            return
+        try:
+            camera.crop_draft_polygon = validate_crop_polygon(
+                camera.crop_draft_points
+            )
+        except ValueError as error:
+            self._set_status(camera, str(error))
+            return
+        camera.crop_draft_closed = True
+        self._render_crop_editor_preview(camera)
+        self._set_status(camera, "Polygon closed. Save it or undo points to adjust.")
+
+    def _undo_camera_crop_point(self, camera: CameraState) -> None:
+        if self.crop_editor_camera_id != camera.id:
+            return
+        if camera.crop_mouse_down:
+            self._reset_crop_drag(camera)
+        if not camera.crop_draft_points and camera.crop_draft_polygon is not None:
+            camera.crop_draft_points = list(camera.crop_draft_polygon)
+        if not camera.crop_draft_points:
+            self._set_status(camera, "There are no polygon points to undo.")
+            return
+        camera.crop_draft_points.pop()
+        camera.crop_draft_polygon = None
+        camera.crop_draft_closed = False
+        self._render_crop_editor_preview(camera)
+        self._set_status(camera, "Last polygon point removed.")
+
+    def _render_crop_editor_preview(self, camera: CameraState) -> None:
+        if camera.raw_frame is not None:
+            self._show_frame(
+                camera,
+                self._compose_camera_frame(
+                    camera,
+                    camera.raw_frame,
+                    camera.latest_people,
+                ),
+            )
+
+    def _use_full_frame_crop(self, camera: CameraState) -> None:
+        if self.crop_editor_camera_id != camera.id:
+            return
+        if not self._persist_camera_crop(camera, None):
+            return
+        self._finish_camera_crop_edit(camera)
+        self._set_status(camera, "Full-frame detection restored.")
+
+    def _cancel_camera_crop(self) -> None:
+        camera = self._camera_by_id(self.crop_editor_camera_id or "")
+        if camera is None:
+            return
+        self._finish_camera_crop_edit(camera)
+        self._set_status(camera, "Crop edit cancelled; saved crop was not changed.")
+
+    def _persist_camera_crop(
+        self,
+        camera: CameraState,
+        polygon: CropPolygon | None,
+    ) -> bool:
+        try:
+            crops = load_camera_crops(self.crop_config_path)
+            if polygon is None:
+                crops.pop(camera.id, None)
+            else:
+                crops[camera.id] = validate_crop_polygon(polygon)
+            save_camera_crops(self.crop_config_path, crops)
+        except (OSError, RuntimeError, ValueError) as error:
+            messagebox.showerror(
+                "Could not save camera crop",
+                f"Crop settings were not changed: {error}",
+                parent=self.root,
+            )
+            return False
+        if camera.crop_polygon != polygon:
+            with camera.lock:
+                camera.crop_polygon = polygon
+                camera.crop_revision += 1
+                camera.inference_result = None
+                camera.last_sample_monotonic = None
+                camera.last_sample_time = None
+                camera.last_occupied_seats.clear()
+                for seat in camera.seats.values():
+                    seat.occupied = False
+                    seat.seconds = 0.0
+                    seat.last_seen = None
+                    seat.pending_frames = 0
+        return True
 
     def _toggle_camera_heatmap(self, camera: CameraState) -> None:
         camera.show_heatmap = not camera.show_heatmap
@@ -1220,7 +2139,7 @@ class MultiCameraChairMonitor:
             self._show_frame(camera, camera.rendered_frame)
         if camera.canvas is not None and camera.hint_background is not None:
             right = max(20, min(event.width - 12, 620))
-            camera.canvas.coords(camera.hint_background, 12, 12, right, 42)
+            camera.canvas.coords(camera.hint_background, 12, 12, right, 78)
             if camera.hint_text is not None:
                 camera.canvas.itemconfigure(
                     camera.hint_text,
@@ -1334,6 +2253,7 @@ class MultiCameraChairMonitor:
                     ):
                         continue
                     camera.latest_frame = frame
+                    camera.resolution = (frame.shape[1], frame.shape[0])
                     camera.latest_capture_monotonic = captured_monotonic
                     camera.latest_capture_time = captured_at
                     camera.connection_status = "LIVE"
@@ -1384,6 +2304,14 @@ class MultiCameraChairMonitor:
         self._show_camera_editor(camera)
 
     def _show_camera_editor(self, camera: CameraState | None = None) -> None:
+        if self.crop_editor_camera_id is not None:
+            editing_camera = self._camera_by_id(self.crop_editor_camera_id)
+            if editing_camera is not None:
+                self._set_status(
+                    editing_camera,
+                    "Save or cancel the crop edit before changing cameras.",
+                )
+            return
         dialog = tk.Toplevel(self.root)
         dialog.title("Edit camera" if camera is not None else "Add camera")
         dialog.configure(bg=PANEL)
@@ -1471,7 +2399,9 @@ class MultiCameraChairMonitor:
                 return
 
             if camera is None:
-                self.cameras.append(new_camera)
+                with self.zone_configuration_lock:
+                    self.cameras.append(new_camera)
+                    self._invalidate_zone_ownership()
                 self._start_capture_thread(new_camera)
                 if not self.focus_camera_id:
                     self.focus_camera_id = new_camera.id
@@ -1482,6 +2412,7 @@ class MultiCameraChairMonitor:
                         camera.source = url
                         camera.source_revision += 1
                         camera.latest_frame = None
+                        camera.resolution = None
                         camera.latest_capture_monotonic = None
                         camera.latest_capture_time = None
                         camera.inference_result = None
@@ -1510,6 +2441,11 @@ class MultiCameraChairMonitor:
 
     def set_camera_enabled(self, camera: CameraState, enabled: bool) -> None:
         previous = camera.enabled
+        if self.crop_editor_camera_id == camera.id:
+            if camera.enabled_var is not None:
+                camera.enabled_var.set(previous)
+            self._set_status(camera, "Save or cancel the crop edit before changing camera state.")
+            return
         if previous and not enabled and not self._persist_report(camera, force=True):
             if camera.enabled_var is not None:
                 camera.enabled_var.set(previous)
@@ -1580,12 +2516,23 @@ class MultiCameraChairMonitor:
                 parent=self.root,
             )
             return
+        if self.crop_editor_camera_id == camera.id:
+            self._reset_crop_drag(camera)
+            camera.crop_draft_polygon = None
+            camera.crop_draft_points.clear()
+            camera.crop_draft_closed = False
+            self.crop_editor_camera_id = None
+            if self.crop_return_view is not None:
+                self.view_mode, self.focus_camera_id = self.crop_return_view
+            self.crop_return_view = None
         with camera.lock:
             camera.removed = True
             camera.enabled = False
             camera.inference_result = None
         self._close_camera_fullscreen(camera)
-        self.cameras = remaining
+        with self.zone_configuration_lock:
+            self.cameras = remaining
+            self._invalidate_zone_ownership()
         if self.focus_camera_id == camera.id:
             self.focus_camera_id = next(
                 (item.id for item in remaining if item.enabled),
@@ -1633,25 +2580,111 @@ class MultiCameraChairMonitor:
         self._update_overview()
         self.root.after(50, self.update_frames)
 
+    def _pose_refine_rfdetr_candidate(
+        self,
+        frame: np.ndarray,
+        candidate: PersonBounds,
+        zones: list[DeskZone],
+        crop_polygon: CropPolygon | None = None,
+    ) -> list[PersonBounds]:
+        frame_height, frame_width = frame.shape[:2]
+        crop_bounds = _padded_crop_bounds(candidate, frame_width, frame_height)
+        if crop_bounds is None:
+            return []
+        left, top, right, bottom = crop_bounds
+        crop = frame[top:bottom, left:right].copy()
+        if crop_polygon is not None:
+            polygon_points = polygon_pixel_points(
+                crop_polygon,
+                frame_width,
+                frame_height,
+            )
+            local_points = np.asarray(
+                [(x - left, y - top) for x, y in polygon_points],
+                dtype=np.int32,
+            )
+            mask = np.zeros(crop.shape[:2], dtype=np.uint8)
+            cv2.fillPoly(mask, [local_points], 255)
+            crop[mask == 0] = 0
+        result = self.model.predict(
+            crop,
+            imgsz=640,
+            conf=0.10,
+            verbose=False,
+        )[0]
+        if result.boxes is None or result.keypoints is None:
+            return []
+
+        seated_people: list[PersonBounds] = []
+        pose_data = result.keypoints.data.tolist()
+        for index, box in enumerate(result.boxes):
+            if index >= len(pose_data):
+                continue
+            crop_x1, crop_y1, crop_x2, crop_y2 = (
+                float(value) for value in box.xyxy[0].tolist()
+            )
+            bounds: PersonBounds = (
+                crop_x1 + left,
+                crop_y1 + top,
+                crop_x2 + left,
+                crop_y2 + top,
+            )
+            inside_chair_area = any(
+                _person_overlaps_zone(bounds, zone, frame_width, frame_height)
+                for zone in zones
+            )
+            if (
+                inside_chair_area
+                and is_sitting_pose(
+                    pose_data[index],
+                    bounds,
+                    within_chair_area=True,
+                )
+                and not any(_boxes_match(bounds, item) for item in seated_people)
+            ):
+                seated_people.append(bounds)
+        return seated_people
+
     def _inference_loop(self) -> None:
+        fallback_cache: dict[
+            str,
+            tuple[tuple[int, int, int], float, list[PersonBounds], str | None],
+        ] = {}
         while self.running:
             processed_any = False
             for camera in tuple(self.cameras):
-                with camera.lock:
-                    if (
-                        camera.removed
-                        or not camera.enabled
-                        or camera.latest_frame is None
-                        or camera.sequence == camera.processed_sequence
-                    ):
-                        continue
-                    frame = camera.latest_frame.copy()
-                    capture_monotonic = camera.latest_capture_monotonic
-                    captured_at = camera.latest_capture_time
-                    sequence = camera.sequence
-                    source_revision = camera.source_revision
-                    zones = list(camera.zones)
-                    camera.processed_sequence = sequence
+                with self.zone_configuration_lock:
+                    zone_revision = self.zone_configuration_revision
+                    zone_priorities = self.zone_camera_priorities
+                    zone_camera_ids = self.zone_camera_ids_by_label
+                    with camera.lock:
+                        if (
+                            camera.removed
+                            or not camera.enabled
+                            or camera.latest_frame is None
+                            or camera.sequence == camera.processed_sequence
+                        ):
+                            continue
+                        frame = camera.latest_frame.copy()
+                        capture_monotonic = camera.latest_capture_monotonic
+                        captured_at = camera.latest_capture_time
+                        sequence = camera.sequence
+                        source_revision = camera.source_revision
+                        crop_revision = camera.crop_revision
+                        crop_polygon = camera.crop_polygon
+                        configured_zones = list(camera.zones)
+                        camera.processed_sequence = sequence
+                zones = self._active_zones(
+                    camera,
+                    configured_zones,
+                    priorities=zone_priorities,
+                    camera_ids_by_label=zone_camera_ids,
+                )
+                inactive_zones = [
+                    zone
+                    for zone in configured_zones
+                    if zone not in zones
+                ]
                 processed_any = True
                 if capture_monotonic is None or captured_at is None:
                     with camera.lock:
@@ -1660,24 +2693,45 @@ class MultiCameraChairMonitor:
                         )
                     continue
                 try:
-                    result = self.model.predict(
+                    frame_height, frame_width = frame.shape[:2]
+                    inference_frame, left, top = _polygon_inference_crop(
                         frame,
-                        imgsz=960,
+                        crop_polygon,
+                    )
+                    result = self.model.predict(
+                        inference_frame,
+                        imgsz=self.inference_profile.imgsz,
                         conf=0.15,
                         verbose=False,
                     )[0]
                     people: list[PersonBounds] = []
+                    pose_bounds: list[PersonBounds] = []
                     if result.boxes is not None and result.keypoints is not None:
                         pose_data = result.keypoints.data.tolist()
-                        frame_height, frame_width = frame.shape[:2]
                         for index, box in enumerate(result.boxes):
                             if index >= len(pose_data):
                                 continue
-                            x1, y1, x2, y2 = (
+                            crop_x1, crop_y1, crop_x2, crop_y2 = (
                                 float(value)
                                 for value in box.xyxy[0].tolist()
                             )
-                            bounds: PersonBounds = (x1, y1, x2, y2)
+                            bounds: PersonBounds = (
+                                crop_x1 + left,
+                                crop_y1 + top,
+                                crop_x2 + left,
+                                crop_y2 + top,
+                            )
+                            if (
+                                crop_polygon is not None
+                                and not _bounds_center_in_polygon(
+                                    bounds,
+                                    crop_polygon,
+                                    frame_width,
+                                    frame_height,
+                                )
+                            ):
+                                continue
+                            pose_bounds.append(bounds)
                             inside_chair_area = any(
                                 _person_overlaps_zone(
                                     bounds,
@@ -1687,32 +2741,144 @@ class MultiCameraChairMonitor:
                                 )
                                 for zone in zones
                             )
+                            inside_other_camera_zone = any(
+                                _person_overlaps_zone(
+                                    bounds,
+                                    zone,
+                                    frame_width,
+                                    frame_height,
+                                )
+                                for zone in inactive_zones
+                            )
+                            if inside_other_camera_zone and not inside_chair_area:
+                                continue
                             if is_sitting_pose(
-                                pose_data[index],
+                                _offset_pose_keypoints(
+                                    pose_data[index],
+                                    left,
+                                    top,
+                                ),
                                 bounds,
                                 within_chair_area=inside_chair_area,
                             ):
                                 people.append(bounds)
                 except (RuntimeError, ValueError, cv2.error) as error:
                     with camera.lock:
-                        if camera.source_revision == source_revision:
+                        if (
+                            camera.source_revision == source_revision
+                            and camera.crop_revision == crop_revision
+                            and self.zone_configuration_revision == zone_revision
+                        ):
                             camera.processing_error = str(error)
                     continue
+                fallback_error: str | None = None
+                cached_fallback = fallback_cache.get(camera.id)
+                analysis_revision = (
+                    source_revision,
+                    crop_revision,
+                    zone_revision,
+                )
+                cache_age = (
+                    capture_monotonic - cached_fallback[1]
+                    if cached_fallback is not None
+                    and cached_fallback[0] == analysis_revision
+                    else None
+                )
+                cache_is_valid = (
+                    cache_age is not None
+                    and 0 <= cache_age <= RFDETR_FALLBACK_CACHE_SECONDS
+                )
+                if not zones:
+                    fallback_cache.pop(camera.id, None)
+                else:
+                    now = time.monotonic()
+                    if self.inference_profile.cpu_optimized:
+                        should_run_fallback = (
+                            now - self.last_cpu_fallback_attempt
+                            >= self.inference_profile.rfdetr_fallback_interval_seconds
+                        )
+                        if should_run_fallback:
+                            self.last_cpu_fallback_attempt = now
+                    else:
+                        should_run_fallback = not cache_is_valid or (
+                            cache_age is not None
+                            and cache_age
+                            >= self.inference_profile.rfdetr_fallback_interval_seconds
+                        )
+                if zones and should_run_fallback:
+                    try:
+                        detections = self.person_detector.predict(
+                            cv2.cvtColor(inference_frame, cv2.COLOR_BGR2RGB),
+                            threshold=RFDETR_PERSON_CONFIDENCE,
+                        )
+                        candidates = _rfdetr_person_candidates(
+                            detections,
+                            self.person_class_id,
+                            zones,
+                            pose_bounds,
+                            frame_width,
+                            frame_height,
+                            left,
+                            top,
+                            crop_polygon,
+                        )
+                        fallback_people: list[PersonBounds] = []
+                        for candidate in candidates:
+                            fallback_people.extend(
+                                self._pose_refine_rfdetr_candidate(
+                                    frame,
+                                    candidate,
+                                    zones,
+                                    crop_polygon,
+                                )
+                            )
+                        fallback_cache[camera.id] = (
+                            analysis_revision,
+                            capture_monotonic,
+                            fallback_people,
+                            None,
+                        )
+                        cached_fallback = fallback_cache[camera.id]
+                        cache_is_valid = True
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        cv2.error,
+                        TypeError,
+                        AttributeError,
+                    ) as error:
+                        fallback_error = f"RF-DETR fallback error: {error}"
+                        fallback_cache[camera.id] = (
+                            analysis_revision,
+                            capture_monotonic,
+                            [],
+                            fallback_error,
+                        )
+                        cached_fallback = fallback_cache[camera.id]
+                        cache_is_valid = True
+                if cache_is_valid and cached_fallback is not None:
+                    fallback_error = cached_fallback[3]
+                    for bounds in cached_fallback[2]:
+                        if not any(_boxes_match(bounds, item) for item in pose_bounds):
+                            if not any(_boxes_match(bounds, item) for item in people):
+                                people.append(bounds)
                 with camera.lock:
                     if (
                         not self.running
                         or camera.removed
                         or not camera.enabled
                         or camera.source_revision != source_revision
+                        or camera.crop_revision != crop_revision
+                        or self.zone_configuration_revision != zone_revision
                     ):
                         continue
-                    camera.processing_error = None
                     camera.inference_result = (
                         sequence,
                         frame,
                         capture_monotonic,
                         captured_at,
                         people,
+                        fallback_error,
                     )
             if not processed_any:
                 time.sleep(0.01)
@@ -1723,10 +2889,17 @@ class MultiCameraChairMonitor:
             if detection is None:
                 return
             camera.inference_result = None
-            _, frame, capture_monotonic, captured_at, people = detection
+            (
+                _,
+                frame,
+                capture_monotonic,
+                captured_at,
+                people,
+                inference_error,
+            ) = detection
             if not camera.enabled:
                 return
-            camera.processing_error = None
+            camera.processing_error = inference_error
 
         camera.raw_frame = frame
         camera.latest_people = people
@@ -1737,21 +2910,28 @@ class MultiCameraChairMonitor:
         )
         if captured_at.date().isoformat() != camera.report["date"]:
             self._persist_report(camera, force=True)
+            people = []
             camera.heatmap = None
-            camera.zones_path, camera.report_path = _camera_paths(
+            zones_path, report_path = _camera_paths(
                 self.project_dir,
                 camera.id,
                 captured_at.date(),
             )
-            camera.zones = load_desk_zones(camera.zones_path)
+            zones = load_desk_zones(zones_path)
+            with self.zone_configuration_lock:
+                with camera.lock:
+                    camera.zones_path = zones_path
+                    camera.report_path = report_path
+                    camera.zones = zones
+                self._invalidate_zone_ownership()
             camera.seats = {
                 zone["name"]: camera.seats.get(zone["name"], SeatState())
-                for zone in camera.zones
+                for zone in zones
             }
             camera.report = load_daily_report(
                 camera.report_path,
                 captured_at.date(),
-                [zone["name"] for zone in camera.zones],
+                [zone["name"] for zone in zones],
             )
             camera.last_sample_monotonic = None
             camera.last_sample_time = None
@@ -1760,13 +2940,17 @@ class MultiCameraChairMonitor:
 
         valid_elapsed = (
             elapsed
-            if elapsed is not None and 0 < elapsed <= MAX_SAMPLE_GAP_SECONDS
+            if (
+                elapsed is not None
+                and 0 < elapsed <= self.inference_profile.max_sample_gap_seconds
+            )
             else 0.0
         )
         if valid_elapsed == 0:
             for seat in camera.seats.values():
                 if not seat.occupied:
                     seat.pending_frames = 0
+        active_zones = self._active_zones(camera)
         self._update_seats(
             camera,
             people,
@@ -1774,18 +2958,23 @@ class MultiCameraChairMonitor:
             valid_elapsed,
             frame.shape[1],
             frame.shape[0],
+            active_zones,
         )
+        active_names = {zone["name"] for zone in active_zones}
         current_occupied = {
-            name for name, state in camera.seats.items() if state.occupied
+            name
+            for name, state in camera.seats.items()
+            if name in active_names and state.occupied
         }
-        if camera.zones:
+        if active_zones:
             add_sampled_interval(
                 camera.report,
                 camera.last_sample_time,
                 captured_at,
                 camera.last_occupied_seats,
                 elapsed,
-                MAX_SAMPLE_GAP_SECONDS,
+                self.inference_profile.max_sample_gap_seconds,
+                current_occupied,
             )
         camera.last_sample_monotonic = capture_monotonic
         camera.last_sample_time = captured_at
@@ -1810,15 +2999,23 @@ class MultiCameraChairMonitor:
         elapsed: float,
         frame_width: int,
         frame_height: int,
+        zones: list[DeskZone],
     ) -> None:
         candidates_by_zone: dict[str, list[tuple[float, float]]] = {
-            zone["name"]: [] for zone in camera.zones
+            zone["name"]: [] for zone in zones
         }
+        active_names = set(candidates_by_zone)
+        for name, state in camera.seats.items():
+            if name not in active_names:
+                state.occupied = False
+                state.seconds = 0.0
+                state.last_seen = None
+                state.pending_frames = 0
         for bounds in people:
             center_x = (bounds[0] + bounds[2]) / 2
             center_y = (bounds[1] + bounds[3]) / 2
             matches: list[tuple[float, str]] = []
-            for zone in camera.zones:
+            for zone in zones:
                 x1, y1, x2, y2 = zone_pixel_bounds(
                     zone,
                     frame_width,
@@ -1841,7 +3038,7 @@ class MultiCameraChairMonitor:
                 distance, name = min(matches)
                 candidates_by_zone[name].append((distance, center_y))
 
-        for zone in camera.zones:
+        for zone in zones:
             name = zone["name"]
             state = camera.seats.setdefault(name, SeatState())
             candidates = candidates_by_zone[name]
@@ -1884,31 +3081,21 @@ class MultiCameraChairMonitor:
                 2,
                 cv2.LINE_AA,
             )
-        for zone_index, zone in enumerate(camera.zones):
+        for zone in camera.zones:
             x1, y1, x2, y2 = zone_pixel_bounds(zone, frame_width, frame_height)
             state = camera.seats.setdefault(zone["name"], SeatState())
-            color = (70, 190, 120) if state.occupied else (130, 150, 180)
+            is_active = self._preferred_camera_id(zone["name"]) in (
+                None,
+                camera.id,
+            )
+            color = (
+                (70, 190, 120)
+                if state.occupied and is_active
+                else (0, 210, 255)
+                if is_active
+                else (128, 128, 128)
+            )
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-            area_label = (
-                zone["name"]
-                if camera.show_user_names
-                else f"CHAIR {zone_index + 1:02d}"
-            )
-            label = (
-                f"{area_label} {self._format_duration(state.seconds)}"
-                if state.occupied
-                else f"{area_label} EMPTY"
-            )
-            cv2.putText(
-                frame,
-                label,
-                (x1 + 4, min(frame_height - 6, y1 + 20)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                color,
-                2,
-                cv2.LINE_AA,
-            )
             if self.setup_mode:
                 for x, y in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
                     cv2.circle(
@@ -1919,19 +3106,191 @@ class MultiCameraChairMonitor:
                         thickness=-1,
                     )
 
+    def _draw_zone_labels(
+        self,
+        camera: CameraState,
+        displayed_frame: np.ndarray,
+        source_width: int,
+        source_height: int,
+    ) -> None:
+        display_height, display_width = displayed_frame.shape[:2]
+        scale_x = display_width / source_width
+        scale_y = display_height / source_height
+        name_scale = 0.32
+        total_scale = 0.32
+        padding = 2
+
+        for zone in camera.zones:
+            x1, y1, _, _ = zone_pixel_bounds(zone, source_width, source_height)
+            preferred_id = self._preferred_camera_id(zone["name"])
+            if preferred_id is not None and preferred_id != camera.id:
+                preferred_camera = self._camera_by_id(preferred_id)
+                lines = (
+                    (zone["name"], name_scale),
+                    (
+                        f"PRIMARY: {preferred_camera.name if preferred_camera else preferred_id}",
+                        total_scale,
+                    ),
+                )
+            else:
+                lines = (
+                    (zone["name"], name_scale),
+                    (
+                        self._format_duration(
+                            camera.report["seats"].get(zone["name"], 0.0)
+                        ),
+                        total_scale,
+                    ),
+                )
+            text_sizes = [
+                cv2.getTextSize(
+                    text,
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    font_scale,
+                    1,
+                )
+                for text, font_scale in lines
+            ]
+            label_width = max(size[0][0] for size in text_sizes) + padding * 2
+            label_height = (
+                sum(size[0][1] + size[1] for size in text_sizes)
+                + padding * 2
+                + 1
+            )
+            label_left = min(
+                max(0, round(x1 * scale_x)),
+                max(0, display_width - label_width),
+            )
+            zone_top = round(y1 * scale_y)
+            label_top = max(0, zone_top - label_height - 1)
+            label_bottom = min(display_height - 1, label_top + label_height)
+            is_active = preferred_id in (None, camera.id)
+            color = (
+                (70, 190, 120)
+                if camera.seats[zone["name"]].occupied and is_active
+                else (0, 210, 255)
+                if is_active
+                else (128, 128, 128)
+            )
+            cv2.rectangle(
+                displayed_frame,
+                (label_left, label_top),
+                (label_left + label_width, label_bottom),
+                (18, 28, 44),
+                thickness=-1,
+            )
+            cv2.rectangle(
+                displayed_frame,
+                (label_left, label_top),
+                (label_left + label_width, label_bottom),
+                color,
+                thickness=1,
+            )
+            text_y = label_top + padding
+            for (text, font_scale), (text_size, baseline) in zip(
+                lines,
+                text_sizes,
+            ):
+                text_y += text_size[1]
+                cv2.putText(
+                    displayed_frame,
+                    text,
+                    (label_left + padding, text_y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    font_scale,
+                    (245, 248, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+                text_y += baseline
+
+    def _prepare_display_image(
+        self,
+        camera: CameraState,
+        frame: np.ndarray,
+        target_width: int,
+        target_height: int,
+    ) -> tuple[Image.Image, int, int]:
+        frame_height, frame_width = frame.shape[:2]
+        scale = min(target_width / frame_width, target_height / frame_height)
+        shown_width = max(1, int(frame_width * scale))
+        shown_height = max(1, int(frame_height * scale))
+        image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        image = image.resize(
+            (shown_width, shown_height),
+            Image.Resampling.BILINEAR,
+        )
+        displayed_frame = cv2.cvtColor(
+            np.asarray(image).copy(),
+            cv2.COLOR_RGB2BGR,
+        )
+        crop_points: tuple[tuple[int, int], ...] = ()
+        crop_is_closed = False
+        if self.crop_editor_camera_id == camera.id and camera.crop_draft_points:
+            crop_points = tuple(
+                (
+                    min(shown_width - 1, max(0, int(x * shown_width))),
+                    min(shown_height - 1, max(0, int(y * shown_height))),
+                )
+                for x, y in camera.crop_draft_points
+            )
+            crop_is_closed = camera.crop_draft_closed
+        else:
+            crop = (
+                camera.crop_draft_polygon
+                if self.crop_editor_camera_id == camera.id
+                else camera.crop_polygon
+            )
+            if crop is not None:
+                crop_points = polygon_pixel_points(crop, shown_width, shown_height)
+                crop_is_closed = True
+        if crop_points:
+            original_frame = displayed_frame
+            if crop_is_closed and len(crop_points) >= 3:
+                mask = np.zeros((shown_height, shown_width), dtype=np.uint8)
+                cv2.fillPoly(
+                    mask,
+                    [np.asarray(crop_points, dtype=np.int32)],
+                    255,
+                )
+                displayed_frame = cv2.convertScaleAbs(
+                    original_frame,
+                    alpha=0.35,
+                )
+                displayed_frame[mask > 0] = original_frame[mask > 0]
+            if len(crop_points) >= 2:
+                cv2.polylines(
+                    displayed_frame,
+                    [np.asarray(crop_points, dtype=np.int32)],
+                    isClosed=crop_is_closed,
+                    color=(0, 255, 255),
+                    thickness=2,
+                )
+            for point in crop_points:
+                cv2.circle(displayed_frame, point, 4, (255, 0, 255), -1)
+        self._draw_zone_labels(
+            camera,
+            displayed_frame,
+            frame_width,
+            frame_height,
+        )
+        return (
+            Image.fromarray(cv2.cvtColor(displayed_frame, cv2.COLOR_BGR2RGB)),
+            shown_width,
+            shown_height,
+        )
+
     def _show_frame(self, camera: CameraState, frame: np.ndarray) -> None:
         camera.rendered_frame = frame
         if camera.canvas is not None and not camera.collapsed:
             target_width = max(1, camera.canvas.winfo_width())
             target_height = max(1, camera.canvas.winfo_height())
             frame_height, frame_width = frame.shape[:2]
-            scale = min(target_width / frame_width, target_height / frame_height)
-            shown_width = max(1, int(frame_width * scale))
-            shown_height = max(1, int(frame_height * scale))
-            image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            image = image.resize(
-                (shown_width, shown_height),
-                Image.Resampling.BILINEAR,
+            image, shown_width, shown_height = self._prepare_display_image(
+                camera,
+                frame,
+                target_width,
+                target_height,
             )
             camera.photo = ImageTk.PhotoImage(image=image)
             offset_x = (target_width - shown_width) // 2
@@ -1958,11 +3317,34 @@ class MultiCameraChairMonitor:
         self._render_fullscreen_frame(camera)
 
     def _update_summary(self, camera: CameraState) -> None:
+        with camera.lock:
+            resolution = camera.resolution
+        resolution_text = (
+            f"RES {resolution[0]}x{resolution[1]}"
+            if resolution is not None
+            else "RES --"
+        )
+        for label in (
+            camera.resolution_label,
+            camera.fullscreen_resolution_label,
+        ):
+            if label is not None:
+                label.configure(text=resolution_text)
         if camera.summary_label is None or camera.users_table is None:
             return
-        seat_names = [zone["name"] for zone in camera.zones]
+        all_zone_names = [zone["name"] for zone in camera.zones]
+        active_zone_names = {
+            zone["name"] for zone in self._active_zones(camera)
+        }
+        seat_names = [
+            name for name in all_zone_names if name in active_zone_names
+        ]
         summary = summarize_daily_report(camera.report, seat_names)
-        occupied_count = sum(camera.seats[name].occupied for name in seat_names)
+        occupied_count = sum(
+            camera.seats[name].occupied
+            for name in seat_names
+            if name in camera.seats
+        )
         total_count = len(seat_names)
         available_count = total_count - occupied_count
         occupancy_percent = (
@@ -1979,6 +3361,7 @@ class MultiCameraChairMonitor:
                 f"{self._format_duration(summary['total_occupied_seconds'])} "
                 f"| monitored: {self._format_duration(summary['monitored_seconds'])} "
                 f"| coverage: {summary['window_coverage_percent']:.1f}% "
+                f"| max gap: {self.inference_profile.max_sample_gap_seconds:.0f}s "
                 f"| gaps excluded: {camera.report['skipped_gaps']}"
             )
         )
@@ -2050,12 +3433,12 @@ class MultiCameraChairMonitor:
                         else "Waiting for video"
                     )
                 )
-        if not camera.show_user_names:
+        if not camera.show_users_table:
             return
         table = camera.users_table
-        table.configure(height=min(max(len(seat_names), 2), 6))
+        table.configure(height=min(max(len(all_zone_names), 2), 6))
         rows: list[tuple[str, str, str, str, str]] = []
-        if not seat_names:
+        if not all_zone_names:
             rows.append(
                 (
                     "row-0",
@@ -2065,8 +3448,24 @@ class MultiCameraChairMonitor:
                     "—",
                 )
             )
-        for index, name in enumerate(seat_names):
-            seat = camera.seats[name]
+        for index, name in enumerate(all_zone_names):
+            preferred_id = self._preferred_camera_id(name)
+            if preferred_id is not None and preferred_id != camera.id:
+                preferred_camera = self._camera_by_id(preferred_id)
+                primary_name = (
+                    preferred_camera.name if preferred_camera else preferred_id
+                )
+                rows.append(
+                    (
+                        f"row-{index}",
+                        name,
+                        f"PRIMARY: {primary_name}",
+                        "—",
+                        "—",
+                    )
+                )
+                continue
+            seat = camera.seats.setdefault(name, SeatState())
             reported_seconds = camera.report["seats"].get(name, 0.0)
             rows.append(
                 (
@@ -2083,7 +3482,13 @@ class MultiCameraChairMonitor:
                 table.delete(item_id)
         for item_id, user, status, current_stay, today_total in rows:
             values = (user, status, current_stay, today_total)
-            tag = "occupied" if status == "SITTING" else "empty"
+            tag = (
+                "occupied"
+                if status == "SITTING"
+                else "ignored"
+                if status.startswith("PRIMARY:")
+                else "empty"
+            )
             if table.exists(item_id):
                 table.item(item_id, values=values, tags=(tag,))
             else:
@@ -2111,10 +3516,12 @@ class MultiCameraChairMonitor:
                     <= MAX_SAMPLE_GAP_SECONDS
                 )
             live_cameras += live
-            total_chairs += len(camera.zones)
+            active_zones = self._active_zones(camera)
+            total_chairs += len(active_zones)
             occupied_chairs += sum(
                 camera.seats[name].occupied
-                for name in (zone["name"] for zone in camera.zones)
+                for name in (zone["name"] for zone in active_zones)
+                if name in camera.seats
             )
         available_chairs = total_chairs - occupied_chairs
         occupancy_percent = (
@@ -2176,8 +3583,12 @@ class MultiCameraChairMonitor:
             write_daily_report_csv(
                 Path(destination),
                 camera.report,
-                [zone["name"] for zone in camera.zones],
+                [
+                    zone["name"]
+                    for zone in self._active_zones(camera)
+                ],
                 camera.label,
+                self.inference_profile.max_sample_gap_seconds,
             )
         except OSError as error:
             messagebox.showerror(
@@ -2187,6 +3598,11 @@ class MultiCameraChairMonitor:
             )
 
     def toggle_setup(self) -> None:
+        if self.crop_editor_camera_id is not None:
+            camera = self._camera_by_id(self.crop_editor_camera_id)
+            if camera is not None:
+                self._set_status(camera, "Save or cancel the crop edit before chair setup.")
+            return
         self.setup_mode = not self.setup_mode
         self.setup_button.configure(
             text="FINISH SETUP" if self.setup_mode else "SET CHAIR AREAS"
@@ -2334,7 +3750,68 @@ class MultiCameraChairMonitor:
             camera.canvas.delete(camera.draft_item)
         camera.draft_item = None
 
+    def _reset_crop_drag(self, camera: CameraState) -> None:
+        camera.crop_gesture_start = None
+        camera.crop_last_canvas_point = None
+        camera.crop_mouse_down = False
+        camera.crop_gesture_moved = False
+
+    def _crop_points_near(
+        self,
+        camera: CameraState,
+        point: tuple[int, int, int, int],
+        target: tuple[float, float],
+    ) -> bool:
+        if camera.display_geometry is None:
+            return False
+        _, _, shown_width, shown_height, frame_width, frame_height = (
+            camera.display_geometry
+        )
+        target_x = target[0] * frame_width
+        target_y = target[1] * frame_height
+        return (
+            abs(point[0] - target_x) * shown_width / frame_width <= 14
+            and abs(point[1] - target_y) * shown_height / frame_height <= 14
+        )
+
+    def _append_crop_point(
+        self,
+        camera: CameraState,
+        point: tuple[int, int, int, int],
+    ) -> None:
+        normalized_point = (point[0] / point[2], point[1] / point[3])
+        if not camera.crop_draft_points or camera.crop_draft_points[-1] != normalized_point:
+            camera.crop_draft_points.append(normalized_point)
+
     def begin_zone_drag(self, camera: CameraState, event: tk.Event) -> None:
+        if self.crop_editor_camera_id == camera.id:
+            point = self._point_from_canvas(camera, event)
+            if point is None:
+                return
+            if camera.crop_draft_closed:
+                camera.crop_draft_polygon = None
+                camera.crop_draft_points.clear()
+                camera.crop_draft_closed = False
+            elif camera.crop_draft_polygon is not None:
+                camera.crop_draft_polygon = None
+                camera.crop_draft_points.clear()
+            if (
+                len(camera.crop_draft_points) >= 3
+                and self._crop_points_near(
+                    camera,
+                    point,
+                    camera.crop_draft_points[0],
+                )
+            ):
+                self._close_camera_crop_polygon(camera)
+                return
+            self._append_crop_point(camera, point)
+            camera.crop_mouse_down = True
+            camera.crop_gesture_moved = False
+            camera.crop_gesture_start = point
+            camera.crop_last_canvas_point = (event.x, event.y)
+            self._render_crop_editor_preview(camera)
+            return
         if (
             not self.setup_mode
             or camera.id != self.focus_camera_id
@@ -2373,6 +3850,28 @@ class MultiCameraChairMonitor:
         )
 
     def update_zone_drag(self, camera: CameraState, event: tk.Event) -> None:
+        if self.crop_editor_camera_id == camera.id:
+            if (
+                not camera.crop_mouse_down
+                or camera.crop_gesture_start is None
+                or camera.crop_last_canvas_point is None
+            ):
+                return
+            point = self._point_from_canvas(camera, event)
+            if point is None:
+                return
+            start = camera.crop_gesture_start
+            if (start[2], start[3]) != (point[2], point[3]):
+                self._reset_crop_drag(camera)
+                self._set_status(camera, "Camera size changed; draw the crop again.")
+                return
+            previous_x, previous_y = camera.crop_last_canvas_point
+            if math.hypot(event.x - previous_x, event.y - previous_y) >= 4:
+                self._append_crop_point(camera, point)
+                camera.crop_last_canvas_point = (event.x, event.y)
+                camera.crop_gesture_moved = True
+                self._render_crop_editor_preview(camera)
+            return
         if (
             not self.setup_mode
             or camera.id != self.focus_camera_id
@@ -2394,6 +3893,33 @@ class MultiCameraChairMonitor:
         )
 
     def finish_zone_drag(self, camera: CameraState, event: tk.Event) -> None:
+        if self.crop_editor_camera_id == camera.id:
+            if not camera.crop_mouse_down or camera.crop_gesture_start is None:
+                return
+            point = self._point_from_canvas(camera, event)
+            if point is None:
+                self._reset_crop_drag(camera)
+                self._set_status(camera, "Keep polygon points inside the camera image.")
+                return
+            start = camera.crop_gesture_start
+            if (start[2], start[3]) != (point[2], point[3]):
+                self._reset_crop_drag(camera)
+                self._set_status(camera, "Camera size changed; draw the crop again.")
+                return
+            was_freehand = camera.crop_gesture_moved
+            self._append_crop_point(camera, point)
+            self._reset_crop_drag(camera)
+            if was_freehand and len(camera.crop_draft_points) >= 3:
+                self._close_camera_crop_polygon(camera)
+            elif was_freehand:
+                self._set_status(
+                    camera,
+                    "Add more points, or click CLOSE POLYGON after three points.",
+                )
+            else:
+                self._render_crop_editor_preview(camera)
+                self._set_status(camera, "Point added; continue, close, or undo.")
+            return
         if (
             not self.setup_mode
             or camera.id != self.focus_camera_id
@@ -2475,11 +4001,11 @@ class MultiCameraChairMonitor:
                 parent=self.root,
             )
             return
-        camera.zones = updated_zones
+        with self.zone_configuration_lock:
+            with camera.lock:
+                camera.zones = updated_zones
+            self._invalidate_zone_ownership()
         camera.seats.setdefault(name, SeatState())
-        camera.last_sample_monotonic = None
-        camera.last_sample_time = None
-        camera.last_occupied_seats = set()
         self._set_status(
             camera,
             f"Adjusted '{name}'." if is_edit else f"Saved '{name}'.",
@@ -2499,6 +4025,7 @@ class MultiCameraChairMonitor:
         if not self.running:
             return
         self.running = False
+        self._close_zone_collage_window()
         for camera in self.cameras:
             self._persist_report(camera, force=True)
             self._close_camera_fullscreen(camera)
