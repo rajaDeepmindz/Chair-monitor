@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "cameras": [
+    {
+      "id": "camera-1",
+      "name": "Camera 1",
+      "url": "rtsp://admin:BlueMoon%402019@192.168.5.103:554/Streaming/channels/401",
+      "enabled": true
+    },
+    {
+      "id": "b57cf71f10074a05a2cd8c53cc64a4ae",
+      "name": "Camera 2",
+      "url": "rtsp://admin:BlueMoon%402019@192.168.5.103:554/Streaming/channels/101",
+      "enabled": true
+    },
+    {
+      "id": "bdeda7c975cf4e3d9360555f4ea27c7f",
+      "name": "Camera 3",
+      "url": "rtsp://admin:BlueMoon%402019@192.168.5.103:554/Streaming/channels/301",
+      "enabled": true
+    }
+  ]
+}
