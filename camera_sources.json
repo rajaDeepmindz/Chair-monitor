@@ -18,6 +18,12 @@
       "name": "Camera 3",
       "url": "rtsp://admin:BlueMoon%402019@192.168.5.103:554/Streaming/channels/301",
       "enabled": true
+    },
+    {
+      "id": "b6ffbc0c3d9049adb8289887f5fd10a6",
+      "name": "Camera 4",
+      "url": "rtsp://admin:BlueMoon%402019@192.168.5.103:554/Streaming/channels/501",
+      "enabled": false
     }
   ]
 }

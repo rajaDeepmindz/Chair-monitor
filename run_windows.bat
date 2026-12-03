@@ -49,10 +49,14 @@ set "APP_EXIT_CODE=%ERRORLEVEL%"
 if not "%APP_EXIT_CODE%"=="0" (
     echo Chair Monitor exited with error code %APP_EXIT_CODE%.
 )
-pause
-exit /b %APP_EXIT_CODE%
+goto keep_open
 
 :failed
 echo.
-pause
-exit /b 1
+set "APP_EXIT_CODE=1"
+
+:keep_open
+echo.
+echo This window will stay open. Type EXIT when you are finished.
+cmd /k
+exit /b %APP_EXIT_CODE%
