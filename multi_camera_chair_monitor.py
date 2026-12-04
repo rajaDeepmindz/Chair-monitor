@@ -439,7 +439,6 @@ def run_multi_camera_chair_monitor(
     config_path: Path,
 ) -> None:
     camera_crops = load_camera_crops(project_dir / "camera_crop_areas.json")
-    model = YOLO(str(project_dir / "yolo11s-pose.pt"))
     person_class_id = next(
         (
             class_id
@@ -454,10 +453,6 @@ def run_multi_camera_chair_monitor(
         torch.cuda.is_available(),
         sum(config.enabled for config in configs),
     )
-    person_detector = RFDETRNano(
-        resolution=640,
-        device="cuda" if torch.cuda.is_available() else "cpu",
-    ).inference(compile=False, batch_size=1)
     report_date = date.today()
     cameras: list[CameraState] = []
     for config in configs:
@@ -490,8 +485,6 @@ def run_multi_camera_chair_monitor(
 
     monitor = MultiCameraChairMonitor(
         cameras,
-        model,
-        person_detector,
         int(person_class_id),
         config_path,
         project_dir,
@@ -504,16 +497,14 @@ class MultiCameraChairMonitor:
     def __init__(
         self,
         cameras: list[CameraState],
-        model: YOLO,
-        person_detector: RFDETRInference,
         person_class_id: int,
         config_path: Path,
         project_dir: Path,
         inference_profile: InferenceProfile,
     ) -> None:
         self.cameras = cameras
-        self.model = model
-        self.person_detector = person_detector
+        self.model: YOLO | None = None
+        self.person_detector: RFDETRInference | None = None
         self.person_class_id = person_class_id
         self.config_path = config_path
         self.project_dir = project_dir
@@ -553,16 +544,74 @@ class MultiCameraChairMonitor:
         self.root.attributes("-fullscreen", True)
         self.root.minsize(1000, 680)
         self._build_ui()
+        self.root.title("Chair occupancy monitor - loading models")
         self.root.protocol("WM_DELETE_WINDOW", self.stop)
 
         for camera in self.cameras:
             self._start_capture_thread(camera)
+        self.live_status_label.configure(
+            text="● LOADING MODELS",
+            fg=WARNING,
+        )
+        threading.Thread(
+            target=self._initialize_models,
+            name="chair-model-initialization",
+            daemon=True,
+        ).start()
+        self.root.after(0, self.update_frames)
+
+    def _initialize_models(self) -> None:
+        try:
+            model_path = self.project_dir / "yolo11s-pose.pt"
+            if not model_path.is_file():
+                raise FileNotFoundError(
+                    f"Required model file was not found: {model_path.name}"
+                )
+            model = YOLO(str(model_path))
+            person_detector = RFDETRNano(
+                resolution=640,
+                device="cuda" if torch.cuda.is_available() else "cpu",
+            ).inference(compile=False, batch_size=1)
+        except Exception as error:
+            self.root.after(0, lambda reason=str(error): self._model_load_failed(reason))
+            return
+
+        if not self.running:
+            return
+        self.model = model
+        self.person_detector = person_detector
+        self.root.after(
+            0,
+            self._models_loaded,
+        )
         threading.Thread(
             target=self._inference_loop,
             name="chair-pose-inference",
             daemon=True,
         ).start()
-        self.root.after(0, self.update_frames)
+
+    def _model_load_failed(self, reason: str) -> None:
+        if not self.running:
+            return
+        self.root.title("Chair occupancy monitor - model initialization failed")
+        self.live_status_label.configure(
+            text="● MODEL ERROR",
+            fg=DANGER,
+        )
+        messagebox.showerror(
+            "Chair Monitor could not start detection",
+            f"The monitor window is open, but AI models could not be initialized.\n\n{reason}",
+            parent=self.root,
+        )
+
+    def _models_loaded(self) -> None:
+        if not self.running:
+            return
+        self.root.title("Chair occupancy monitor")
+        self.live_status_label.configure(
+            text="● LIVE",
+            fg=SUCCESS,
+        )
 
     def _build_zone_camera_index(self) -> dict[str, set[str]]:
         camera_ids_by_label: dict[str, set[str]] = {}

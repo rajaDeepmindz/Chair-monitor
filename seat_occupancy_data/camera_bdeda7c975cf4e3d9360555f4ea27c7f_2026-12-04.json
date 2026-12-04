@@ -1,16 +1,16 @@
 {
   "date": "2026-12-04",
-  "observed_seconds": 1296.876443000007,
+  "observed_seconds": 6095.425872000007,
   "skipped_gaps": 0,
   "seats": {
     "Ashok sir": 0.0,
     "wordpress": 0.0,
     "samarth": 0.0,
-    "intern": 1140.167975000006,
-    "Chandan sir": 194.09723600000032,
+    "intern": 3803.216625999997,
+    "IOS developer": 4684.303995999981,
+    "raja": 1409.7353480000002,
+    "DevOps": 1495.821310000004,
     "Faiz": 0.0,
-    "raja": 747.0769769999997,
-    "IOS developer": 1090.8204290000033,
-    "DevOps": 389.59149499999984
+    "Chandan sir": 683.6969140000009
   }
 }

@@ -11,13 +11,6 @@ if not exist "requirements.txt" (
     echo ERROR: requirements.txt was not found.
     goto failed
 )
-if not exist "yolo11s-pose.pt" (
-    echo ERROR: Required model file yolo11s-pose.pt was not found.
-    echo The model weights are excluded from the GitHub ZIP.
-    echo Copy yolo11s-pose.pt from your old PC into this project folder.
-    goto failed
-)
-
 where py >nul 2>nul
 if errorlevel 1 (
     echo ERROR: Python Launcher was not found.
@@ -43,7 +36,7 @@ echo Checking and installing project dependencies...
 if errorlevel 1 goto failed
 
 echo Starting Chair Monitor...
-".venv\Scripts\python.exe" test.py
+".venv\Scripts\python.exe" -u test.py
 set "APP_EXIT_CODE=%ERRORLEVEL%"
 
 if not "%APP_EXIT_CODE%"=="0" (
