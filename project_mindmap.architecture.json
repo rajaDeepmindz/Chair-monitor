@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Chair Monitor Project Map",
+    "output": "project_mindmap.html",
+    "quality_profile": "showcase",
+    "viewBox": [1040, 650]
+  },
+  "layout": { "mode": "grid", "cols": 3, "gapX": 180, "gapY": 120, "cellW": 180, "cellH": 82 },
+  "components": [
+    {
+      "id": "operator",
+      "type": "external",
+      "label": "Operator",
+      "sublabel": "Configure cameras and zones",
+      "pos": [40, 70],
+      "size": [180, 82]
+    },
+    {
+      "id": "launcher",
+      "type": "backend",
+      "label": "Launcher",
+      "sublabel": "run_windows.bat -> test.py",
+      "pos": [430, 70],
+      "size": [180, 82]
+    },
+    {
+      "id": "monitor-ui",
+      "type": "frontend",
+      "label": "Tkinter Monitor UI",
+      "sublabel": "Grid, setup, status, collage",
+      "pos": [820, 70],
+      "size": [180, 82]
+    },
+    {
+      "id": "rtsp-cameras",
+      "type": "external",
+      "label": "RTSP Cameras",
+      "sublabel": "Live video sources",
+      "pos": [40, 270],
+      "size": [180, 82]
+    },
+    {
+      "id": "capture",
+      "type": "backend",
+      "label": "Capture Workers",
+      "sublabel": "Latest frame per camera",
+      "pos": [430, 270],
+      "size": [180, 82]
+    },
+    {
+      "id": "detectors",
+      "type": "backend",
+      "label": "Pose + Fallback",
+      "sublabel": "YOLO pose; RF-DETR fallback",
+      "pos": [820, 270],
+      "size": [180, 82]
+    },
+    {
+      "id": "zone-engine",
+      "type": "backend",
+      "label": "Zone + Seat State",
+      "sublabel": "Crop, match, assign, accumulate",
+      "pos": [430, 470],
+      "size": [180, 82]
+    },
+    {
+      "id": "reporting",
+      "type": "backend",
+      "label": "Reporting",
+      "sublabel": "10:00-18:30 totals and CSV",
+      "pos": [820, 470],
+      "size": [180, 82]
+    },
+    {
+      "id": "project-data",
+      "type": "database",
+      "label": "Project Data Files",
+      "sublabel": "Camera, crop, zone, report JSON",
+      "pos": [40, 470],
+      "size": [180, 82]
+    }
+  ],
+  "connections": [
+    {
+      "id": "operator-launches",
+      "from": "operator",
+      "to": "launcher",
+      "label": "start and configure"
+    },
+    {
+      "id": "launcher-starts-ui",
+      "from": "launcher",
+      "to": "monitor-ui",
+      "label": "initializes models, then UI"
+    },
+    {
+      "id": "cameras-to-capture",
+      "from": "rtsp-cameras",
+      "to": "capture",
+      "label": "RTSP video"
+    },
+    {
+      "id": "detection-to-zones",
+      "from": "detectors",
+      "to": "zone-engine",
+      "label": "person boxes and poses",
+      "labelAt": [790, 395]
+    },
+    {
+      "id": "data-to-zones",
+      "from": "project-data",
+      "to": "zone-engine",
+      "label": "load crop, zones, priorities"
+    },
+    {
+      "id": "ui-configures-zones",
+      "from": "monitor-ui",
+      "to": "zone-engine",
+      "label": "draw/edit zones and ownership",
+      "labelAt": [790, 220]
+    },
+    {
+      "id": "zones-to-reports",
+      "from": "zone-engine",
+      "to": "reporting",
+      "label": "owned occupied-seat samples",
+      "labelAt": [790, 560]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Live path",
+      "items": [
+        "RTSP capture workers provide frames to the inference loop.",
+        "YOLO pose detects sitting; RF-DETR supplies fallback candidates."
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Counting path",
+      "items": [
+        "Normalized chair zones and manual camera priorities gate attribution.",
+        "Sampling records only the 10:00-18:30 reporting window."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Important boundary",
+      "items": [
+        "Zone labels are manual; the system does not identify a person by face.",
+        "Zone collage is a tiled view, not geometric panorama stitching."
+      ]
+    }
+  ]
+}
